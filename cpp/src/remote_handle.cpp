@@ -173,27 +173,56 @@ bool is_read_out_of_bounds(std::size_t file_offset, std::size_t size, std::size_
  */
 bool url_has_aws_s3_http_format(std::string const& url)
 {
-  // Currently KvikIO supports the following AWS S3 HTTP URL formats:
-  static std::array const s3_patterns = {
-    // Virtual host style: https://<bucket-name>.s3.<region-code>.amazonaws.com/<object-key-name>
-    std::regex(R"(https?://[^/]+\.s3\.[^.]+\.amazonaws\.com/.+$)", std::regex_constants::icase),
+  // The patterns below are matched against the host and the path that libcurl parses. Matching
+  // them against the whole URL would accept a non-AWS host, such as "evil.com" in
+  // "https://evil.com?.s3.us-east-1.amazonaws.com/key".
+  detail::UrlParser::UrlComponents components;
+  try {
+    components = detail::UrlParser::parse(url);
+  } catch (std::runtime_error const&) {
+    // libcurl cannot parse `url` at all.
+    return false;
+  }
+  if ((components.scheme != "http" && components.scheme != "https") ||
+      !components.host.has_value() || !components.path.has_value()) {
+    return false;
+  }
 
-    // Path style (deprecated but still popular):
-    // https://s3.<region-code>.amazonaws.com/<bucket-name>/<object-key-name>
-    std::regex(R"(https?://s3\.[^.]+\.amazonaws\.com/[^/]+/.+$)", std::regex_constants::icase),
+  // Currently KvikIO supports the following AWS S3 HTTP URL formats.
+  // Hosts that start with the bucket name. The path is "/<object-key-name>".
+  static std::array const bucket_in_host_patterns = {
+    // Virtual host style: <bucket-name>.s3.<region-code>.amazonaws.com
+    std::regex(R"(^.+\.s3\.[^.]+\.amazonaws\.com$)", std::regex_constants::icase),
+    // Legacy global endpoint, with no region code: <bucket-name>.s3.amazonaws.com
+    std::regex(R"(^.+\.s3\.amazonaws\.com$)", std::regex_constants::icase),
+    // Legacy regional endpoint, with - instead of . after s3: <bucket-name>.s3-<region-code>...
+    std::regex(R"(^.+\.s3-[^.]+\.amazonaws\.com$)", std::regex_constants::icase)};
+  // Hosts without the bucket name. The path is "/<bucket-name>/<object-key-name>".
+  static std::array const bucket_in_path_patterns = {
+    // Path style (deprecated but still popular): s3.<region-code>.amazonaws.com
+    std::regex(R"(^s3\.[^.]+\.amazonaws\.com$)", std::regex_constants::icase),
+    // Legacy global endpoint, with no region code: s3.amazonaws.com
+    std::regex(R"(^s3\.amazonaws\.com$)", std::regex_constants::icase),
+    // Legacy regional endpoint, with - instead of . after s3: s3-<region-code>.amazonaws.com
+    std::regex(R"(^s3-[^.]+\.amazonaws\.com$)", std::regex_constants::icase)};
 
-    // Legacy global endpoint: no region code
-    std::regex(R"(https?://[^/]+\.s3\.amazonaws\.com/.+$)", std::regex_constants::icase),
-    std::regex(R"(https?://s3\.amazonaws\.com/[^/]+/.+$)", std::regex_constants::icase),
+  auto const& host = components.host.value();
+  auto const& path = components.path.value();
 
-    // Legacy regional endpoint: s3 and region code are delimited by - instead of .
-    std::regex(R"(https?://[^/]+\.s3-[^.]+\.amazonaws\.com/.+$)", std::regex_constants::icase),
-    std::regex(R"(https?://s3-[^.]+\.amazonaws\.com/[^/]+/.+$)", std::regex_constants::icase)};
-
-  return std::any_of(s3_patterns.begin(), s3_patterns.end(), [&url = url](auto const& pattern) {
-    std::smatch match_result;
-    return std::regex_match(url, match_result, pattern);
-  });
+  auto const host_matches_any = [&host](auto const& patterns) {
+    return std::any_of(patterns.begin(), patterns.end(), [&host](auto const& pattern) {
+      return std::regex_match(host, pattern);
+    });
+  };
+  if (host_matches_any(bucket_in_host_patterns)) {
+    std::regex static const key_pattern{R"(^/.+$)"};
+    return std::regex_match(path, key_pattern);
+  }
+  if (host_matches_any(bucket_in_path_patterns)) {
+    std::regex static const bucket_and_key_pattern{R"(^/[^/]+/.+$)"};
+    return std::regex_match(path, bucket_and_key_pattern);
+  }
+  return false;
 }
 
 char const* get_remote_endpoint_type_name(RemoteEndpointType remote_endpoint_type)
